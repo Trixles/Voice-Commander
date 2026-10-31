@@ -178,8 +178,11 @@ def _open_pw_record(source: str) -> subprocess.Popen:
     # Not routed through core.run: pw-record is a long-running streaming
     # process whose stdout we read from a thread and which we .kill() on
     # mic toggle. Neither run_bg nor run_capture models this lifecycle.
+    # --raw is required: without it stdout is an AU container whose byte
+    # order changes between PipeWire releases (big-endian since 1.6.10),
+    # and the recognizer reads headerless little-endian s16.
     return subprocess.Popen(
-        ["pw-record", f"--target={source}", "--format=s16", f"--rate={SAMPLE_RATE}", "--channels=1", "-"],
+        ["pw-record", "--raw", f"--target={source}", "--format=s16", f"--rate={SAMPLE_RATE}", "--channels=1", "-"],
         stdout=subprocess.PIPE,
     )
 

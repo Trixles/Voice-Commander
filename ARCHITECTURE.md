@@ -92,7 +92,11 @@ companion — keep them in sync.
   restarts get a fresh recognizer while heavy engine state stays loaded
   in the entry point's closure. `SAMPLE_RATE` (16000)
   is owned by `core/recognizer.py`; `pw-record`'s invocation reads it
-  from there. Engine-runtime imports stay deferred inside the concrete
+  from there. `pw-record` MUST run with `--raw`: the seam takes headerless
+  little-endian s16, and without the flag stdout is an AU container whose
+  byte order is PipeWire's call (1.6.10 went big-endian, which turned all
+  speech into noise tags that clean to empty, with no error anywhere).
+  Engine-runtime imports stay deferred inside the concrete
   classes (onnxruntime/numpy inside `SileroVAD.__init__`) so importing
   the modules stays cheap and headless-testable. The state machine is
   tested engine-free via this seam (`tests/test_listener.py`).

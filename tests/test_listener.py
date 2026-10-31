@@ -579,3 +579,19 @@ def test_auto_pause_reuses_gate_snapshot_net_zero_queries(monkeypatch):
     assert r["paused"] == [["spotify"]]
     assert r["list_playing_calls"] == []
     assert r["snapshot_calls"] == [1]
+
+
+def test_pw_record_requests_headerless_raw_pcm(monkeypatch):
+    """Without --raw, pw-record wraps stdout in an AU container whose byte
+    order is pw-record's choice: 1.6.9 wrote little-endian, 1.6.10 writes
+    big-endian. The recognizer reads headerless little-endian s16, so the
+    container turned every word into noise -- whisper heard "(explosion)"."""
+    captured = {}
+
+    def fake_popen(argv, **kwargs):
+        captured["argv"] = argv
+        return object()
+
+    monkeypatch.setattr(listener.subprocess, "Popen", fake_popen)
+    listener._open_pw_record("some-source")
+    assert "--raw" in captured["argv"]

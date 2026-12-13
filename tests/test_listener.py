@@ -13,6 +13,8 @@ completion (audio queue ends with a None sentinel -> loop breaks), and
 asserts on state transitions and matcher calls.
 """
 
+import array
+import math
 import queue
 
 import pytest
@@ -39,8 +41,11 @@ class ScriptedRecognizer:
 def run_machine(events, monkeypatch, try_match=None, state=State.SLEEPING,
                 rec_cls=ScriptedRecognizer,
                 playing_players=(), auto_pause=True,
-                media_rows=None, wake_words=("computer",)):
+                media_rows=None, wake_words=("computer",), chunks=None):
     """Drive run_listener over `events` and return the harness artifacts.
+
+    `chunks` replaces the dummy audio, one chunk per event, for tests that
+    care about the bytes themselves.
 
     playing_players / auto_pause feed the auto-pause-on-wake hook: the hook
     shells out to playerctl on every wake, so it's stubbed here so tests never
@@ -59,7 +64,7 @@ def run_machine(events, monkeypatch, try_match=None, state=State.SLEEPING,
     # sentinel _start_reader uses to signal pw-record death -> loop exits.
     audio = queue.Queue()
     for i in range(len(events)):
-        audio.put(b"chunk%d" % i)
+        audio.put(chunks[i] if chunks is not None else b"chunk%d" % i)
     audio.put(None)
 
     class FakeProc:
@@ -581,6 +586,145 @@ def test_auto_pause_reuses_gate_snapshot_net_zero_queries(monkeypatch):
     assert r["snapshot_calls"] == [1]
 
 
+# -- Built-in phrases match whole words, not substrings ------------------------
+#
+# A pending shutdown used to be confirmed by any utterance containing the
+# letters "yes" ("yesterday", "close my eyes"), and "open microsoft teams"
+# toggled open mic because it contains "open mic".
+
+
+def test_confirm_needs_the_whole_word():
+    assert listener._is_confirm("yes") is True
+    assert listener._is_confirm("yes do it") is True
+    assert listener._is_confirm("computer confirm") is True
+    assert listener._is_confirm("yesterday i went") is False
+    assert listener._is_confirm("close my eyes") is False
+
+
+def test_cancel_needs_the_whole_word():
+    assert listener._is_cancel("cancel") is True
+    assert listener._is_cancel("cancellation policy") is False
+
+
+def test_open_mic_needs_the_whole_phrase(monkeypatch):
+    monkeypatch.setattr(commands, "get_open_mic_phrases",
+                        lambda: {"open mic", "open microphone"})
+    assert listener._is_open_mic_command("computer open mic") is True
+    assert listener._is_open_mic_command("open microphone") is True
+    assert listener._is_open_mic_command("open microsoft teams") is False
+
+
+def test_close_mic_needs_the_whole_phrase(monkeypatch):
+    monkeypatch.setattr(commands, "get_close_mic_phrases", lambda: {"close mic"})
+    assert listener._is_close_mic_command("close mic") is True
+    assert listener._is_close_mic_command("close microsoft teams") is False
+
+
+# -- Crash guard: an exception must not leave VC silently deaf -----------------
+#
+# run_listener runs on a background thread. Before the guard, any exception
+# escaping it (a hand-edited command missing "phrases", a VAD error) killed
+# that thread: tray icon healthy, app deaf, no sign anything was wrong.
+
+
+def test_crash_guard_catches_notifies_and_reports(monkeypatch):
+    def _boom(**kwargs):
+        raise KeyError("phrases")
+    monkeypatch.setattr(listener, "run_listener", _boom)
+    toasts = []
+    monkeypatch.setattr(listener, "_notify", lambda *a, **k: toasts.append(a))
+    err = listener.run_listener_guarded(last_error=None, source="x")
+    assert "KeyError" in err
+    assert len(toasts) == 1
+
+
+def test_crash_guard_toasts_a_repeated_error_only_once(monkeypatch):
+    """A bug that crashes on every restart would otherwise toast every few
+    seconds forever. Same error text as last time -> journal only."""
+    def _boom(**kwargs):
+        raise KeyError("phrases")
+    monkeypatch.setattr(listener, "run_listener", _boom)
+    toasts = []
+    monkeypatch.setattr(listener, "_notify", lambda *a, **k: toasts.append(a))
+    first = listener.run_listener_guarded(last_error=None, source="x")
+    listener.run_listener_guarded(last_error=first, source="x")
+    assert len(toasts) == 1
+
+
+def test_crash_guard_clean_return_reports_no_error(monkeypatch):
+    monkeypatch.setattr(listener, "run_listener", lambda **kwargs: None)
+    assert listener.run_listener_guarded(last_error="old", source="x") is None
+
+
+# -- Audio queue is bounded: a hung whisper-server can't build a backlog -------
+#
+# transcribe blocks the listener loop; meanwhile the reader thread keeps
+# queueing 125 ms chunks. Unbounded, that backlog replays minutes-old speech
+# once the server recovers -- firing stale commands.
+
+
+def test_audio_queue_drops_oldest_when_full(monkeypatch):
+    monkeypatch.setattr(listener, "AUDIO_QUEUE_MAX", 5)
+    chunks = [b"c%02d" % i for i in range(20)] + [b""]
+
+    class FakeStdout:
+        def read(self, n):
+            return chunks.pop(0)
+
+    class FakeProc:
+        stdout = FakeStdout()
+
+    q = listener._start_reader(FakeProc())
+    # Reader thread exits after the b"" -> None sentinel.
+    import time as _t
+    deadline = _t.time() + 2
+    while chunks and _t.time() < deadline:
+        _t.sleep(0.01)
+    _t.sleep(0.05)
+    items = []
+    while not q.empty():
+        items.append(q.get_nowait())
+    assert len(items) <= 5
+    assert items[-1] is None              # the end sentinel survives
+    assert items[-2] == b"c19"            # newest audio kept, oldest dropped
+
+
+def test_crash_guard_stops_the_crashed_runs_mic_recorder(monkeypatch):
+    """A crash skips run_listener's own proc.kill() calls. Without cleanup,
+    every crash would leave an orphaned pw-record holding the mic open."""
+    class FakeProc:
+        killed = False
+        def kill(self):
+            FakeProc.killed = True
+
+    audio = queue.Queue()
+    audio.put(b"chunk0")
+    audio.put(None)
+    monkeypatch.setattr(listener, "_open_pw_record", lambda source: FakeProc())
+    monkeypatch.setattr(listener, "_start_reader", lambda proc: audio)
+    monkeypatch.setattr(listener, "_notify", lambda *a, **k: None)
+    monkeypatch.setattr(listener, "_notify_general", lambda *a, **k: None)
+    monkeypatch.setattr(commands, "get_overrides", lambda: [])
+    monkeypatch.setattr(commands, "get_command_window", lambda: 8)
+    monkeypatch.setattr(listener.media_control, "metadata_snapshot", lambda env: [])
+    monkeypatch.setattr(listener.media_control, "pause_players", lambda n, e: None)
+    def _boom(text, gui_env, context):
+        raise KeyError("phrases")
+    monkeypatch.setattr(commands, "try_match", _boom)
+
+    err = listener.run_listener_guarded(
+        None,
+        source="fake-source",
+        recognizer_factory=lambda: ScriptedRecognizer(
+            [RecognizerEvent("final", "computer open reddit")]),
+        detector=WakeWordDetector(["computer"]),
+        context=Context(),
+        gui_env={},
+    )
+    assert "KeyError" in err
+    assert FakeProc.killed is True
+
+
 def test_pw_record_requests_headerless_raw_pcm(monkeypatch):
     """Without --raw, pw-record wraps stdout in an AU container whose byte
     order is pw-record's choice: 1.6.9 wrote little-endian, 1.6.10 writes
@@ -595,3 +739,43 @@ def test_pw_record_requests_headerless_raw_pcm(monkeypatch):
     monkeypatch.setattr(listener.subprocess, "Popen", fake_popen)
     listener._open_pw_record("some-source")
     assert "--raw" in captured["argv"]
+
+
+def _quiet_audio_chunk():
+    # A full 125 ms chunk of low-level tone: what a real mic hands us.
+    samples = array.array(
+        "h", (int(40 * math.sin(i / 8)) for i in range(2000)))
+    return samples.tobytes()
+
+
+def _swapped(chunk):
+    samples = array.array("h", chunk)
+    samples.byteswap()
+    return samples.tobytes()
+
+
+def _format_warnings(result):
+    return [n for n in result["notifications"] if "garbled" in n[0]]
+
+
+def test_byte_swapped_audio_warns_loudly_once(monkeypatch):
+    bad = _swapped(_quiet_audio_chunk())
+    r = run_machine([None, None, None], monkeypatch, chunks=[bad, bad, bad])
+    assert len(_format_warnings(r)) == 1
+    index = r["notifications"].index(_format_warnings(r)[0])
+    assert r["notification_sources"][index] == "_notify"
+
+
+def test_correct_audio_does_not_warn(monkeypatch):
+    good = _quiet_audio_chunk()
+    r = run_machine([None, None], monkeypatch, chunks=[good, good])
+    assert _format_warnings(r) == []
+
+
+def test_format_check_waits_past_digital_silence(monkeypatch):
+    # A muted or just-opened stream says nothing about byte order, so the
+    # verdict comes from the first chunk that holds any signal.
+    silence = bytes(4000)
+    bad = _swapped(_quiet_audio_chunk())
+    r = run_machine([None, None], monkeypatch, chunks=[silence, bad])
+    assert len(_format_warnings(r)) == 1

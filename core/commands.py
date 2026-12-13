@@ -6,7 +6,11 @@ Command registry, matching, argument extraction, and dispatch.
 Two distinct match paths -- do NOT conflate them:
 
   Non-slot phrases  ("open reddit", "volume up")
-      -> SequenceMatcher fuzzy match against n-gram windows of heard text.
+      -> SequenceMatcher fuzzy match against the WHOLE heard text (there is
+         no n-gram windowing), with a tail-rescore guard and a stricter
+         floor for one-word phrases -- see _match_non_slot in core/matcher.py.
+         So a one-word command only fires when it's said (nearly) alone:
+         "pause" works, "pause the music" doesn't.
 
   Slot-bearing phrases  ("open {app}", "set volume to {level}")
       -> Regex extraction of the slot region first, then fuzzy match of the
@@ -48,7 +52,7 @@ from core.overrides import DEFAULT_OVERRIDES
 import core.paths as paths
 from core.paths import CONFIG_PATH
 from core.run import run_capture
-from core.wake import BAKED_IN_WAKE_WORDS, custom_wake_words
+from core.wake import BAKED_IN_WAKE_WORDS, WakeWordDetector, custom_wake_words
 
 
 # -- Default mic phrase lists ------------------------------------------------
@@ -101,6 +105,10 @@ ACTION_REGISTRY: dict[str, Any] = {
 CHECK_MTIME_EVERY = 100
 DEFAULT_THRESHOLD = 0.75
 DEFAULT_COOLDOWN = 3
+# Actions where saying it again right away is the point (like tapping a
+# volume key twice), so they default to no cooldown. Keyed on the action,
+# not the command name, so existing configs get it with no migration.
+_REPEATABLE_ACTIONS = frozenset({"volume_up", "volume_down"})
 
 _commands: list[dict] = []
 _config: dict = {}
@@ -951,6 +959,14 @@ def _score_segment(
 
 # -- Chain segment matching ---------------------------------------------------
 
+def _cooldown_for(cmd: dict) -> float:
+    """Seconds a command stays unrepeatable after firing. An explicit
+    "cooldown" in the config always wins; otherwise repeatable actions
+    (volume) get 0 and everything else gets DEFAULT_COOLDOWN."""
+    default = 0 if cmd.get("action") in _REPEATABLE_ACTIONS else DEFAULT_COOLDOWN
+    return cmd.get("cooldown", default)
+
+
 def _match_chain_segments(
     segments: list[str],
 ) -> tuple[list, bool, bool]:
@@ -1009,7 +1025,7 @@ def _match_chain_segments(
             print(f"[commands] Chain aborted: '{cmd['name']}' requires confirmation")
             log(f"!! Chain aborted: '{cmd['name']}' requires confirmation")
             return matches, False, True
-        cooldown = cmd.get("cooldown", DEFAULT_COOLDOWN)
+        cooldown = _cooldown_for(cmd)
         if cooldown > 0:
             last = _last_fired.get(cmd["name"], 0.0)
             if time.time() - last < cooldown:
@@ -1211,10 +1227,13 @@ def try_match(heard: str, gui_env: dict, context) -> bool:
 
     heard = heard.strip().lower()
 
-    for wake_word in get_wake_words():
-        if heard.startswith(wake_word):
-            heard = heard[len(wake_word):].strip()
-            break
+    # Same whole-word rules the listener woke on: "computerized" is not a
+    # wake word, and chatter before the wake word isn't part of the command.
+    # A bare wake word is a wake, not a command: nothing to match.
+    detector = WakeWordDetector(get_wake_words())
+    if detector.is_wake_only(heard):
+        return False
+    heard = detector.strip_wake(heard)
 
     if not heard:
         return False
@@ -1351,13 +1370,17 @@ def try_match(heard: str, gui_env: dict, context) -> bool:
     print(f"[commands] Best match: '{best_cmd['name']}' (score {score:.2f})")
 
     # Cooldown check
-    cooldown = best_cmd.get("cooldown", DEFAULT_COOLDOWN)
+    cooldown = _cooldown_for(best_cmd)
     if cooldown > 0:
         last = _last_fired.get(best_cmd["name"], 0.0)
         elapsed = time.time() - last
         if elapsed < cooldown:
+            # Understood, deliberately ignored. Return True (handled): False
+            # would make the listener toast "No match", which tells the user
+            # VC didn't understand them.
             print(f"[commands] '{best_cmd['name']}' on cooldown ({elapsed:.1f}s / {cooldown}s elapsed), ignoring.")
-            return False
+            log(f"'{best_cmd.get('display_name') or best_cmd['name']}' on cooldown, ignored")
+            return True
 
     if best_cmd.get("confirm"):
         context.pending_confirm = best_cmd

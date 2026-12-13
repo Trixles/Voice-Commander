@@ -42,8 +42,18 @@ readonly MODELS_DIR="${DATA_DIR}/models"
 # Whisper backend assets. Model name must match the whisper_model config
 # default (core/commands.py --emit-defaults).
 readonly WHISPER_MODEL_NAME="base.en"
-readonly WHISPER_MODEL_URL="https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-${WHISPER_MODEL_NAME}.bin"
+#
+# Both downloads are pinned and checksummed. The Whisper URL names a fixed
+# HuggingFace commit instead of the moving "main" branch, and each file's
+# SHA-256 must match before it's installed. If upstream ever changes a file,
+# the install stops with a clear error instead of quietly installing
+# something the code wasn't written for (core/vad.py, for one, expects this
+# exact Silero model's inputs).
+readonly WHISPER_MODEL_REV="5359861c739e955e79d9a303bcbc70fb988958b1"
+readonly WHISPER_MODEL_URL="https://huggingface.co/ggerganov/whisper.cpp/resolve/${WHISPER_MODEL_REV}/ggml-${WHISPER_MODEL_NAME}.bin"
+readonly WHISPER_MODEL_SHA256="a03779c86df3323075f5e796cb2ce5029f00ec8869eee3fdfb897afe36c6d002"
 readonly SILERO_VAD_URL="https://github.com/dscripka/openWakeWord/releases/download/v0.5.1/silero_vad.onnx"
+readonly SILERO_VAD_SHA256="a35ebf52fd3ce5f1469b2a36158dba761bc47b973ea3382b3186ca15b1f5af28"
 
 # Extract __version__ from core/__init__.py so we can echo it on success.
 # Pure-bash read keeps install.sh self-sufficient (no need to install the
@@ -214,6 +224,20 @@ install_app() {
 
 # -- Venv --------------------------------------------------------------------
 install_venv() {
+    # Rebuilding re-downloads every dependency (PySide6 alone is hundreds of
+    # MB), so only rebuild when something the venv depends on changed:
+    # requirements.txt, or the system Python's major.minor version (a Python
+    # upgrade breaks an existing venv). The stamp is written LAST, so a build
+    # that died halfway has no stamp and gets rebuilt next time.
+    local stamp_file="${VENV_DIR}/.vc-build-stamp"
+    local stamp
+    stamp="python $(python3 -c 'import sys; print(f"{sys.version_info.major}.{sys.version_info.minor}")') requirements $(sha256sum "${REPO_DIR}/requirements.txt" | cut -d' ' -f1)"
+    if [[ -x "${VENV_DIR}/bin/python" && -f "${stamp_file}" \
+          && "$(cat "${stamp_file}")" == "${stamp}" ]]; then
+        ok "Virtual environment up to date (nothing it depends on changed)."
+        return
+    fi
+
     info "Creating Python virtual environment..."
     rm -rf "${VENV_DIR}"
     python3 -m venv "${VENV_DIR}"
@@ -227,6 +251,7 @@ install_venv() {
     # venv detection still works: pyvenv.cfg resolves relative to the
     # symlink's directory.
     ln -sf python "${VENV_DIR}/bin/voice-commander"
+    echo "${stamp}" > "${stamp_file}"
     ok "Virtual environment ready."
 }
 
@@ -263,28 +288,46 @@ install_kwin_script() {
 }
 
 # -- Whisper backend models ---------------------------------------------------
+# Download $1 (url) to $2 (dest) unless dest already exists with SHA-256 $3.
+# $4 is a human-readable label for messages.
+#
+# The download lands in "<dest>.part" and is only moved into place after its
+# checksum matches. Downloading straight to dest meant an interrupted
+# download left a truncated file that every later run "found" and skipped.
+# Checking existing files too means a truncated file from before this fix
+# gets replaced instead of trusted.
+fetch_verified() {
+    local url="$1" dest="$2" sha="$3" label="$4"
+    if [[ -f "${dest}" ]]; then
+        if echo "${sha}  ${dest}" | sha256sum -c --status; then
+            ok "${label} already present and verified."
+            return
+        fi
+        warn "${label} on disk doesn't match its checksum -- downloading a fresh copy."
+    fi
+    info "Downloading ${label}..."
+    if ! curl -fL --progress-bar -o "${dest}.part" "${url}"; then
+        rm -f "${dest}.part"
+        die "Failed to download ${label} from ${url}"
+    fi
+    if ! echo "${sha}  ${dest}.part" | sha256sum -c --status; then
+        rm -f "${dest}.part"
+        die "Downloaded ${label} doesn't match its expected checksum. Not installing it."
+    fi
+    mv -f "${dest}.part" "${dest}"
+    ok "${label} installed and verified."
+}
+
 install_whisper_models() {
     mkdir -p "${MODELS_DIR}/whisper"
 
-    local ggml="${MODELS_DIR}/whisper/ggml-${WHISPER_MODEL_NAME}.bin"
-    if [[ -f "${ggml}" ]]; then
-        ok "Whisper model already present, skipping download."
-    else
-        info "Downloading Whisper model ${WHISPER_MODEL_NAME} (~142 MB)..."
-        curl -fL --progress-bar -o "${ggml}" "${WHISPER_MODEL_URL}" \
-            || die "Failed to download Whisper model from ${WHISPER_MODEL_URL}"
-        ok "Whisper model installed."
-    fi
+    fetch_verified "${WHISPER_MODEL_URL}" \
+        "${MODELS_DIR}/whisper/ggml-${WHISPER_MODEL_NAME}.bin" \
+        "${WHISPER_MODEL_SHA256}" "Whisper model ${WHISPER_MODEL_NAME} (~142 MB)"
 
-    local silero="${MODELS_DIR}/silero_vad.onnx"
-    if [[ -f "${silero}" ]]; then
-        ok "Silero VAD model already present, skipping download."
-    else
-        info "Downloading Silero VAD model (~2 MB)..."
-        curl -fL --progress-bar -o "${silero}" "${SILERO_VAD_URL}" \
-            || die "Failed to download Silero VAD model from ${SILERO_VAD_URL}"
-        ok "Silero VAD model installed."
-    fi
+    fetch_verified "${SILERO_VAD_URL}" \
+        "${MODELS_DIR}/silero_vad.onnx" \
+        "${SILERO_VAD_SHA256}" "Silero VAD model (~2 MB)"
 
     # whisper-server is a system binary (pacman: whisper-cpp), not something
     # we install. Only the whisper backend needs it, so warn instead of die.
@@ -297,18 +340,30 @@ install_whisper_models() {
 install_config() {
     mkdir -p "${CONFIG_DIR}"
     local config="${CONFIG_DIR}/commands.json"
-    if [[ -f "${config}" ]]; then
+    # -s = exists AND is non-empty. An empty commands.json isn't a config
+    # anyone wrote -- older installers could leave one behind (see below) --
+    # so it gets regenerated rather than "preserved".
+    if [[ -s "${config}" ]]; then
         ok "Existing commands.json preserved (not overwritten)."
     else
         info "Generating default commands.json..."
         # Generate the default config by running core.commands as a module.
         # This keeps the default command list defined in ONE place (Python),
         # used by both the installer and the in-app 'Restore Defaults' button.
-        (cd "${APP_DIR}" && "${VENV_DIR}/bin/python" -m core.commands --emit-defaults) > "${config}" 2>/dev/null
-        if [[ $? -ne 0 || ! -s "${config}" ]]; then
-            rm -f "${config}"
-            die "Failed to generate default config."
+        #
+        # Generate into a temp file and only move it into place once it parses
+        # as JSON. Redirecting straight into commands.json created the file
+        # before Python even ran, and because of `set -e` a failure exited the
+        # script before any cleanup -- leaving an empty commands.json that
+        # later runs preserved and the app refused to load. Errors are no
+        # longer sent to /dev/null, so a failure shows its actual cause.
+        local tmp="${config}.tmp"
+        if ! (cd "${APP_DIR}" && "${VENV_DIR}/bin/python" -m core.commands --emit-defaults) > "${tmp}" \
+           || ! "${VENV_DIR}/bin/python" -m json.tool "${tmp}" >/dev/null; then
+            rm -f "${tmp}"
+            die "Failed to generate default config (see the error above)."
         fi
+        mv -f "${tmp}" "${config}"
         ok "Default commands.json installed."
     fi
 }
@@ -334,10 +389,18 @@ install_service() {
         "${REPO_DIR}/voice-commander.service.in" > "${service_file}"
 
     # whisper-server companion unit: BindsTo the app unit (never outlives
-    # it). Only actually started when recognizer_backend=whisper -- the app
-    # starts it on demand (core/whisper_server.py).
+    # it). The app starts it on demand (core/whisper_server.py).
+    #
+    # The binary path is filled in from wherever whisper-server actually is
+    # (e.g. /usr/local/bin for a from-source build). Hardcoding /usr/bin
+    # passed the PATH check above and then failed at start with a generic
+    # "Transcription unavailable". If it's missing entirely, fall back to
+    # the distro-package location; the warning above already told the user.
     local server_unit="${SYSTEMD_USER_DIR}/${APP_NAME}-server.service"
+    local whisper_bin
+    whisper_bin="$(command -v whisper-server || echo /usr/bin/whisper-server)"
     sed -e "s|@APP_NAME@|${APP_NAME}|g" \
+        -e "s|@WHISPER_SERVER@|${whisper_bin}|g" \
         "${REPO_DIR}/vc-whisper-server.service.in" > "${server_unit}"
 
     systemctl --user daemon-reload

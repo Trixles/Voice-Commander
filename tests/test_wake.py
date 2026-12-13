@@ -20,7 +20,7 @@ import sys
 # package (same shim as tests/test_matcher.py).
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
 
-from core.wake import WakeWordDetector  # noqa: E402
+from core.wake import WakeWordDetector, contains_phrase  # noqa: E402
 
 
 # -- check: whole-word wake match (NOT substring) -----------------------------
@@ -151,3 +151,52 @@ def test_matched_skips_blank_entries_without_misalignment():
     answer by one."""
     d = WakeWordDetector(["", "computer"])
     assert d.matched("computer") == ["computer"]
+
+
+# -- strip_wake: remove the wake word (and anything before it) ---------------
+#
+# try_match must strip the wake word the same whole-word way the detector
+# found it. The old startswith() strip turned "computerized" into "ized" and
+# left "okay computer open reddit" unstripped (scored 0.61 -> no match).
+
+
+def test_strip_wake_removes_leading_wake_word():
+    d = WakeWordDetector(["computer"])
+    assert d.strip_wake("computer open reddit") == "open reddit"
+
+
+def test_strip_wake_drops_words_spoken_before_the_wake_word():
+    d = WakeWordDetector(["computer"])
+    assert d.strip_wake("okay computer open reddit") == "open reddit"
+
+
+def test_strip_wake_leaves_embedded_wake_word_alone():
+    d = WakeWordDetector(["computer"])
+    assert d.strip_wake("computerized") == "computerized"
+
+
+def test_strip_wake_keeps_text_when_wake_word_is_last():
+    """'shut down the computer' said in LISTENING: stripping would leave
+    nothing to match, so the text stays whole."""
+    d = WakeWordDetector(["computer"])
+    assert d.strip_wake("shut down the computer") == "shut down the computer"
+
+
+def test_strip_wake_multiword_custom_wake():
+    d = WakeWordDetector(["computer", "hey dude"])
+    assert d.strip_wake("hey dude volume up") == "volume up"
+
+
+# -- contains_phrase: whole-word phrase check (confirm, cancel, mic toggles) --
+
+
+def test_contains_phrase_requires_whole_words():
+    assert contains_phrase("yes", {"yes"}) is True
+    assert contains_phrase("yes do it", {"yes"}) is True
+    assert contains_phrase("yesterday i went", {"yes"}) is False
+    assert contains_phrase("close my eyes", {"yes"}) is False
+
+
+def test_contains_phrase_multiword_phrase_is_not_a_prefix_match():
+    assert contains_phrase("computer open mic", {"open mic"}) is True
+    assert contains_phrase("open microsoft teams", {"open mic"}) is False

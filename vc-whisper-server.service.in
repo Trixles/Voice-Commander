@@ -27,6 +27,6 @@ After=@APP_NAME@.service
 [Service]
 Type=simple
 EnvironmentFile=%h/.config/@APP_NAME@/whisper-server.env
-ExecStart=/usr/bin/whisper-server -m ${WHISPER_MODEL_PATH} --host 127.0.0.1 --port ${WHISPER_PORT}
+ExecStart=@WHISPER_SERVER@ -m ${WHISPER_MODEL_PATH} --host 127.0.0.1 --port ${WHISPER_PORT}
 Restart=on-failure
 RestartSec=2

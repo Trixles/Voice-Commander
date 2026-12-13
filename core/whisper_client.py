@@ -19,10 +19,15 @@ import wave
 from core.recognizer import SAMPLE_RATE
 
 
-def transcribe_pcm(pcm: bytes, url: str, timeout: float = 30.0) -> str:
+def transcribe_pcm(pcm: bytes, url: str, timeout: float = 10.0) -> str:
     """POST a segment of 16kHz s16 mono PCM to whisper-server, return its
     raw transcription text. Raises OSError (urllib.error.URLError is a
-    subclass) when the server is unreachable -- callers decide policy."""
+    subclass) when the server is unreachable -- callers decide policy.
+
+    The timeout is a hang detector, not a performance budget: base.en
+    transcribes a segment in well under a second here, so 10 s of silence
+    from the server means it's stuck. While this call blocks, the listener
+    loop is frozen, so a long timeout means a long deaf stretch."""
     # whisper-server wants a WAV file upload, so wrap the raw PCM in a
     # RIFF header in memory.
     buf = io.BytesIO()

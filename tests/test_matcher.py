@@ -579,3 +579,71 @@ def test_braced_phrase_with_slot_def_still_matches(monkeypatch):
     assert res is not None
     assert res[1]["name"] == "move"
     assert res[2] == {"alias": "left"}
+
+
+# -- Wake-word stripping goes through the whole-word detector ------------------
+
+
+def test_words_before_the_wake_word_are_stripped(matcher_env):
+    """Whisper can put pre-wake chatter in the same segment. The old
+    startswith() strip left 'okay computer open reddit' intact, and it
+    scored 0.61 -> no match."""
+    dispatched, _, _ = matcher_env
+    assert try_match("okay computer open reddit", {}, _Ctx()) is True
+    assert [d[0] for d in dispatched] == ["open_reddit"]
+
+
+# -- Cooldown: a repeat inside the window is ignored quietly, not "No match" --
+
+
+def test_command_on_cooldown_is_handled_not_a_miss(matcher_env, monkeypatch):
+    """try_match returning False makes the listener toast 'No match', which
+    tells the user VC didn't understand them. It did -- it deliberately
+    ignored a repeat. Return True (handled) and don't dispatch."""
+    import time as _t
+    dispatched, _, _ = matcher_env
+    monkeypatch.setattr(commands, "_commands", [
+        {"name": "launch_dolphin", "phrases": ["launch dolphin"],
+         "action": "launch_app", "args": {"app": "dolphin"}, "cooldown": 3},
+    ])
+    monkeypatch.setattr(commands, "_last_fired", {"launch_dolphin": _t.time()})
+    assert try_match("launch dolphin", {}, _Ctx()) is True
+    assert dispatched == []
+
+
+def test_volume_commands_have_no_default_cooldown(matcher_env, monkeypatch):
+    """Repeating 'volume up' is the whole interface, like tapping a volume
+    key. With no explicit cooldown in the config, volume_up/volume_down
+    default to 0 -- existing configs included, since they carry no key."""
+    import time as _t
+    dispatched, _, _ = matcher_env
+    monkeypatch.setattr(commands, "_commands", [
+        {"name": "volume_up", "phrases": ["volume up"],
+         "action": "volume_up", "args": {}},
+    ])
+    monkeypatch.setattr(commands, "_last_fired", {"volume_up": _t.time()})
+    assert try_match("volume up", {}, _Ctx()) is True
+    assert [d[0] for d in dispatched] == ["volume_up"]
+
+
+def test_other_commands_keep_the_default_cooldown(matcher_env, monkeypatch):
+    import time as _t
+    dispatched, _, _ = matcher_env
+    monkeypatch.setattr(commands, "_commands", [
+        {"name": "launch_dolphin", "phrases": ["launch dolphin"],
+         "action": "launch_app", "args": {"app": "dolphin"}},
+    ])
+    monkeypatch.setattr(commands, "_last_fired", {"launch_dolphin": _t.time()})
+    try_match("launch dolphin", {}, _Ctx())
+    assert dispatched == []
+
+
+def test_bare_wake_word_is_not_scored_against_commands(matcher_env, monkeypatch):
+    """'computer' alone is a wake, not a command. strip_wake keeps text that
+    would otherwise be empty, so try_match must bail out on a wake-only
+    utterance itself instead of fuzzy-scoring the word 'computer'."""
+    scored = []
+    monkeypatch.setattr(commands, "_score_segment",
+                        lambda seg: scored.append(seg) or None)
+    assert try_match("computer", {}, _Ctx()) is False
+    assert scored == []

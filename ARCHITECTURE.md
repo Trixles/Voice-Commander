@@ -96,6 +96,10 @@ companion — keep them in sync.
   little-endian s16, and without the flag stdout is an AU container whose
   byte order is PipeWire's call (1.6.10 went big-endian, which turned all
   speech into noise tags that clean to empty, with no error anywhere).
+  The listener checks each run's first non-silent chunk with
+  `recognizer.looks_byte_swapped` and toasts via the always-on `_notify` if
+  the bytes are backwards. Don't replace that with a count of empty
+  transcripts: healthy game audio produced 581 of them in a row.
   Engine-runtime imports stay deferred inside the concrete
   classes (onnxruntime/numpy inside `SileroVAD.__init__`) so importing
   the modules stays cheap and headless-testable. The state machine is
@@ -107,6 +111,22 @@ companion — keep them in sync.
   (strip/lower/punctuation) in the listener — it belongs behind the
   seam. Hardcode 16000 anywhere but `SAMPLE_RATE`. Pass a live
   recognizer into `run_listener` (restarts need the factory).
+
+### Audio queue is bounded; the transcription timeout is a hang detector
+- **What:** `_start_reader` (`core/listener.py`) feeds a
+  `queue.Queue(maxsize=AUDIO_QUEUE_MAX)` (80 chunks of 125 ms = 10 s). When
+  it's full, the reader drops the OLDEST chunk and logs once per backlog
+  episode. `whisper_client.transcribe_pcm` defaults to a 10 s timeout (was
+  30 s). Both 2026-09-25.
+- **Why:** Transcription runs synchronously inside `rec.feed()`, so it
+  freezes the listener loop while the reader thread keeps queueing audio.
+  Unbounded, a hung whisper-server built a backlog that replayed
+  minutes-old speech once the server recovered, firing stale commands.
+  base.en transcribes a segment in well under a second here, so 10 s of
+  silence from the server means it's stuck, and every second of timeout is
+  a second of deafness.
+- **Don't:** Drop the NEWEST audio instead (that's what the user is saying
+  now). Raise the timeout back toward 30 s as a "safety margin".
 
 ### Normalization split: hallucination filter vs user overrides
 - **What:** Two separate, sequential rewrites of transcripts
@@ -196,7 +216,31 @@ companion — keep them in sync.
   hand-edited `commands.json` can still carry them, so the runtime guard is the
   real safety net, not the UI.
 - **Don't:** Move the guard up into `try_match` as a blanket catch-all — that
-  would mask unrelated matcher bugs. Guard at the compile point only.
+  would mask unrelated matcher bugs. Guard at the compile point only. (The
+  thread-level safety net is `run_listener_guarded`, below — it restarts
+  loudly with a traceback, which is the opposite of masking.)
+
+### Listener crashes are loud and restart themselves
+- **What:** `voice_commander._listener_thread` calls
+  `core/listener.py::run_listener_guarded`, not `run_listener`. Any exception
+  escaping the listener is printed with its full traceback, logged to the Log
+  tab, and toasted with the always-on `_notify`; the restart loop then brings
+  the listener back up. The same error twice in a row toasts only once (a
+  bug that crashes on every restart would otherwise toast every few seconds);
+  a clean return resets that. It also kills the crashed run's `pw-record`
+  (tracked in `_listener_proc`): a crash skips `run_listener`'s own
+  `proc.kill()` calls, and each crash would otherwise orphan a recorder
+  holding the mic. Added 2026-09-25 (Tyler's ruling, from an external code
+  review).
+- **Why:** The listener thread had no catch. Any escaping exception (a
+  hand-edited command missing `phrases`, an error in the Silero VAD call,
+  which sits outside the recognizer's transcribe try/except) killed the
+  thread: healthy tray icon, deaf app, no explanation. Same failure the
+  2026-08-17 whisper outage taught us to make loud.
+- **Don't:** Swallow the traceback, or drop the toast to journal-only — the
+  point is that the user finds out. Don't use it as a reason to skip the
+  targeted guards (slot-regex compile, transcribe); those keep a single bad
+  utterance from restarting the whole listener.
 
 ### Slot phrases take the slot path only when the command declares slots
 - **What:** In `_score_segment()` (`core/commands.py`), the slot branch is
@@ -275,6 +319,22 @@ companion — keep them in sync.
   user-action rows. Abort a chain on a disabled segment. Check the `enabled`
   flag before scoring (best-match-then-check-enabled is deliberate, so an
   enabled lower-scorer can't shadow a disabled higher-scorer).
+
+### Cooldown repeats are ignored quietly; volume has no default cooldown
+- **What:** `_cooldown_for(cmd)` (`core/commands.py`) is the one place a
+  command's cooldown is decided: an explicit `"cooldown"` in the config
+  wins; otherwise actions in `_REPEATABLE_ACTIONS` (`volume_up`,
+  `volume_down`) get 0 and everything else gets `DEFAULT_COOLDOWN` (3 s).
+  A single-match command on cooldown returns True from `try_match`
+  (handled) with a Log-tab line, not False. 2026-09-25.
+- **Why:** Returning False made the listener toast "No match", telling the
+  user VC didn't understand a command it had understood and deliberately
+  ignored. And repeating "volume up" is the interface, like tapping a
+  volume key. Keying the exemption on the ACTION (not the command name, not
+  a new config field) means existing configs get it with no migration.
+- **Scope note:** A chain containing an on-cooldown segment still aborts
+  wholesale and returns False (shared path with the confirm-required
+  rejection). Left as-is on purpose; revisit only if it shows up in use.
 
 ### Default overrides toggle via a disabled-pattern list, filtered at assembly
 - **What:** The shipped `DEFAULT_OVERRIDES` (`core/overrides.py`) can each be
@@ -470,6 +530,31 @@ companion — keep them in sync.
 - **Don't:** Point the service at the repo checkout. Hardcode
   `voice-commander` (the parent namespace) anywhere in `core/` —
   derive from `core/paths.py`. Let install.sh write to parent paths.
+
+### Installer never leaves a half-finished file behind
+- **What (2026-09-25):**
+  - `install_config` generates into `commands.json.tmp`, checks it parses
+    as JSON, then moves it into place; errors are shown, not sent to
+    `/dev/null`. An existing EMPTY `commands.json` is regenerated (`-s`),
+    a non-empty one is always preserved.
+  - `fetch_verified` downloads each model to `<file>.part`, checks its
+    SHA-256, and only then moves it into place. Files already on disk are
+    checked too; a mismatch is re-downloaded. The Whisper URL is pinned to a
+    HuggingFace commit (`WHISPER_MODEL_REV`), not `main`.
+  - `install_venv` rebuilds only when `.vc-build-stamp` (system Python
+    major.minor + `requirements.txt` hash) doesn't match; the stamp is
+    written last, so a half-built venv has none and gets rebuilt.
+  - The whisper-server unit gets the binary path from `command -v` at
+    install time (`@WHISPER_SERVER@`), falling back to `/usr/bin`.
+- **Why:** Under `set -euo pipefail`, the old `(...) > commands.json` exited
+  before its own cleanup and left a 0-byte file that every later run
+  "preserved" and the app refused to load. An interrupted `curl -o` left a
+  truncated model that later runs skipped. Rebuilding the venv every run
+  re-downloaded PySide6 for a one-line change. A hardcoded
+  `/usr/bin/whisper-server` passed the PATH check and then failed to start.
+- **Don't:** Write straight to a final path. Trust a file's existence as
+  proof it's complete. Update a model URL without updating its SHA-256
+  (install will refuse the file, which is the point).
 
 ### ReSpeaker LED control depends on a udev rule the installer does NOT install
 - **What:** `hardware/respeaker.py` shells out to `xvf_host` to drive the
@@ -964,9 +1049,20 @@ companion — keep them in sync.
   still matches (`\b` needs a word char on one side — breaks "c++"). `re.escape`
   makes user-config wake words literal; multi-word phrases ("hey computer") join
   tokens on `\s+`. `is_wake_only()` removes wake words using the same patterns.
+- **Same rules everywhere (2026-09-25):** `strip_wake()` is how `try_match`
+  removes the wake word (it drops the first whole-word wake word AND anything
+  said before it, e.g. "okay computer open reddit" -> "open reddit", but
+  leaves the text whole if nothing would remain). It replaced a
+  `startswith()` strip that turned "computerized" into "ized" and missed
+  pre-wake chatter. `contains_phrase()` applies the same whole-word patterns
+  to the listener's built-in phrases (confirm, cancel, open/close mic); those
+  were substring checks, so "yesterday" confirmed a pending shutdown and
+  "open microsoft teams" toggled open mic.
 - **Why:** Substring matching tripped the wake on any longer word embedding the
   wake word — a real misfire source.
-- **Don't:** Revert to `w in t`. Use `\b` (breaks punctuation-flanked words).
+- **Don't:** Revert to `w in t`, or strip/compare wake words or built-in
+  phrases any other way than through `core/wake.py`. Use `\b` (breaks
+  punctuation-flanked words).
   Add PySide6/engine deps — `core/wake.py` is stdlib-only (`re`) with a pure-logic
   test suite (`tests/test_wake.py`); keep it that way.
 

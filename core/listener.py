@@ -30,13 +30,14 @@ import queue
 import subprocess
 import threading
 import time
+import traceback
 
 from core.context import Context, State
 from core.log_buffer import log
 from core.notify import notify as _notify
-from core.recognizer import SAMPLE_RATE
+from core.recognizer import SAMPLE_RATE, looks_byte_swapped
 from core.run import get_default_source
-from core.wake import BAKED_IN_WAKE_WORDS, WakeWordDetector
+from core.wake import BAKED_IN_WAKE_WORDS, WakeWordDetector, contains_phrase
 from core.actions import apps
 import core.commands as commands
 import core.media_control as media_control
@@ -156,6 +157,15 @@ CANCEL_PHRASES    = {"cancel", "never mind", "abort"}
 
 CONFIRM_WINDOW = 5   # seconds to say "confirm" before the pending command expires
 
+# Max audio chunks buffered between the pw-record reader and the listener
+# loop. 4000-byte chunks at 16 kHz s16 mono = 125 ms each, so 80 = 10 s.
+AUDIO_QUEUE_MAX = 80
+
+# The pw-record process of the current run_listener call. run_listener kills
+# it on every normal exit path; a crash skips those, so run_listener_guarded
+# kills it instead of leaving an orphaned recorder holding the mic open.
+_listener_proc = None
+
 # Confirmation notification body -- lists all valid confirm/cancel phrases.
 _CONFIRM_BODY = (
     "Say 'confirm', 'yes', or 'do it' to proceed.\n"
@@ -194,10 +204,27 @@ def _start_reader(proc: subprocess.Popen) -> queue.Queue:
     PipeWire keeps the pipe open after device removal, so the main loop uses
     queue.get(timeout=...) to detect stalls instead of relying on EOF.
     """
-    q = queue.Queue()
+    # Bounded: while a transcription blocks the listener loop, this thread
+    # keeps queueing audio. Unbounded, a hung whisper-server would build a
+    # backlog that replays minutes-old speech (and fires stale commands) once
+    # the server recovers. When full, drop the OLDEST chunk -- recent audio
+    # is what the user is saying now.
+    q = queue.Queue(maxsize=AUDIO_QUEUE_MAX)
     def _reader():
+        dropping = False
         while True:
             data = proc.stdout.read(4000)
+            if q.full():
+                try:
+                    q.get_nowait()
+                except queue.Empty:
+                    pass  # the consumer emptied it in the meantime
+                if not dropping:
+                    # Log once per backlog episode, not 8 times a second.
+                    print("[listener] Audio backlog full -- dropping oldest audio.")
+                    dropping = True
+            else:
+                dropping = False
             q.put(data if data else None)
             if not data:
                 break
@@ -271,19 +298,19 @@ def _normalize(text: str) -> str:
 
 
 def _is_open_mic_command(text: str) -> bool:
-    return any(phrase in text for phrase in commands.get_open_mic_phrases())
+    return contains_phrase(text, commands.get_open_mic_phrases())
 
 
 def _is_close_mic_command(text: str) -> bool:
-    return any(phrase in text for phrase in commands.get_close_mic_phrases())
+    return contains_phrase(text, commands.get_close_mic_phrases())
 
 
 def _is_confirm(text: str) -> bool:
-    return any(phrase in text for phrase in CONFIRM_PHRASES)
+    return contains_phrase(text, CONFIRM_PHRASES)
 
 
 def _is_cancel(text: str) -> bool:
-    return any(phrase in text for phrase in CANCEL_PHRASES)
+    return contains_phrase(text, CANCEL_PHRASES)
 
 
 # -- Core listener loop -------------------------------------------------------
@@ -338,7 +365,9 @@ def run_listener(
         print(f"[listener] -> CONFIRMING ({context.pending_confirm.get('name')})")
 
     rec  = recognizer_factory()
+    global _listener_proc
     proc = _open_pw_record(source)
+    _listener_proc = proc  # so run_listener_guarded can stop it after a crash
     audio_queue = _start_reader(proc)
 
     # Batch backends (whisper) deliver each VAD segment of a chain as its
@@ -356,6 +385,14 @@ def run_listener(
     # recognizer reports failures as "error" events; warn LOUDLY once per
     # outage and re-arm on recovery.
     transcription_down: bool = False
+
+    # Capture-format warning. Garbled audio fails silently: pw-record, the VAD
+    # and whisper all look healthy, whisper just labels everything as noise
+    # (lived it on 2026-10-31, when PipeWire 1.6.10 swapped the byte order).
+    # Empty transcripts can't be the alarm, since a long game session
+    # legitimately produces hundreds in a row, so check the audio itself: once
+    # per run, on the first chunk that holds any signal.
+    audio_format_verified: bool = False
 
     command_window_start: float = 0.0
     command_window: int = commands.get_command_window()
@@ -440,6 +477,20 @@ def run_listener(
                         return
             except queue.Empty:
                 pass
+
+        # -- Capture-format check ---------------------------------------------
+        if not audio_format_verified:
+            swapped = looks_byte_swapped(data)
+            if swapped is not None:
+                audio_format_verified = True
+            if swapped:
+                print("[listener] Captured audio is byte-swapped, speech will not transcribe.")
+                _notify("Mic audio is garbled",
+                        "The mic is on but its audio is unreadable, so commands "
+                        "won't work -- a PipeWire update may have changed the "
+                        "capture format.",
+                        gui_env=gui_env)
+                log("Mic audio is garbled (byte-swapped)")
 
         event = rec.feed(data)
         if event is None:
@@ -648,3 +699,42 @@ def run_listener(
                 else:
                     print("[listener] Command matched in open mic, staying in OPEN_MIC.")
                     set_state(State.OPEN_MIC)
+
+
+def run_listener_guarded(last_error: str | None, **kwargs) -> str | None:
+    """Run run_listener(**kwargs), turning any escaping exception into a loud
+    failure instead of a silent one.
+
+    run_listener runs on a background thread. An uncaught exception there
+    kills the thread: tray icon still healthy, app deaf, nothing to tell you
+    why. Here the error is logged with its traceback, shown in the Log tab,
+    and toasted with the always-on _notify, and then the caller's restart
+    loop brings the listener back up.
+
+    This is NOT a catch that hides bugs: every crash still prints a full
+    traceback. It only guarantees the app never goes quiet about one.
+
+    `last_error` is what the previous call returned. A bug that crashes on
+    every restart would otherwise toast every few seconds forever, so the
+    same error twice in a row goes to the journal only.
+
+    Returns the error text ("TypeName: message"), or None on a clean return.
+    """
+    try:
+        run_listener(**kwargs)
+        return None
+    except Exception as e:
+        err = f"{type(e).__name__}: {e}"
+        print(f"[listener] Listener crashed, restarting: {err}")
+        traceback.print_exc()
+        log(f"!! Listener error: {err}")
+        if _listener_proc is not None:
+            try:
+                _listener_proc.kill()
+            except Exception:
+                pass  # already gone; nothing to clean up
+        if err != last_error:
+            _notify("Voice Commander hit an error",
+                    "Voice control restarted. Details are in the journal.",
+                    gui_env=kwargs.get("gui_env"))
+        return err

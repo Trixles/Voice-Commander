@@ -51,7 +51,7 @@ from PySide6.QtNetwork import QLocalServer, QLocalSocket
 import core.commands as commands
 from core.context import Context, State
 from core.env import GUI_ENV
-from core.listener import run_listener, wait_for_mic_ready
+from core.listener import run_listener_guarded, wait_for_mic_ready
 from core.recognizer import make_recognizer_factory
 from core.run import get_default_source
 from core.tray import VoiceCommanderTray
@@ -129,6 +129,7 @@ def _listener_thread(
 ) -> None:
     """Outer restart loop for the listener, runs in a background thread."""
     first_run = True
+    last_error = None  # what the previous listener run crashed with, if anything
     while True:
         source = get_default_source()
         print(f"{_TAG} Default source: {source}")
@@ -148,7 +149,8 @@ def _listener_thread(
             continue
 
         state_queue.put(State.SLEEPING)
-        run_listener(
+        last_error = run_listener_guarded(
+            last_error,
             source=source,
             recognizer_factory=recognizer_factory,
             detector=detector,

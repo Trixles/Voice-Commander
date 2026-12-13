@@ -35,6 +35,27 @@ def custom_wake_words(words: list[str]) -> list[str]:
     return out
 
 
+def _phrase_pattern(phrase: str) -> re.Pattern:
+    """Compile `phrase` into a whole-word regex (see the lookaround notes in
+    WakeWordDetector.__init__). Shared by the detector and contains_phrase so
+    wake words and the listener's built-in phrases (confirm, cancel, mic
+    toggles) all use one definition of "whole word"."""
+    tokens = [re.escape(tok) for tok in phrase.lower().split()]
+    body = r"\s+".join(tokens)
+    return re.compile(r"(?<!\w)" + body + r"(?!\w)")
+
+
+def contains_phrase(text: str, phrases) -> bool:
+    """True if any of `phrases` occurs in `text` as whole words.
+
+    A plain `phrase in text` check matches inside longer words: "yes" is in
+    "yesterday" and "eyes", and "open mic" is in "open microsoft teams".
+    That's how a pending shutdown got confirmed by unrelated speech.
+    """
+    t = text.lower()
+    return any(_phrase_pattern(p).search(t) for p in phrases if p.strip())
+
+
 class WakeWordDetector:
     def __init__(self, wake_words: list[str]):
         # Normalize each wake word to lowercase with internal whitespace
@@ -62,9 +83,7 @@ class WakeWordDetector:
         for w in self.wake_words:
             if not w:  # skip blank entries; an empty pattern would match all
                 continue
-            tokens = [re.escape(tok) for tok in w.split()]
-            body = r"\s+".join(tokens)
-            self._patterns.append(re.compile(r"(?<!\w)" + body + r"(?!\w)"))
+            self._patterns.append(_phrase_pattern(w))
 
     def check(self, text: str) -> bool:
         """True if any wake word occurs as a whole word in text."""
@@ -81,6 +100,28 @@ class WakeWordDetector:
         t = text.lower()
         words = [w for w in self.wake_words if w]
         return [w for w, p in zip(words, self._patterns) if p.search(t)]
+
+    def strip_wake(self, text: str) -> str:
+        """Drop the first whole-word wake word and everything said before it.
+
+        "okay computer open reddit" -> "open reddit". Words before the wake
+        word are pre-wake chatter that Whisper put in the same segment; they
+        aren't part of the command. Uses the same whole-word patterns as
+        check(), so "computerized" is never treated as a wake word.
+
+        If nothing would be left ("shut down the computer" said while
+        listening), the text is returned unchanged -- the wake word was part
+        of the command, not a prefix to it.
+        """
+        t = text.lower().strip()
+        # Earliest match across all wake words wins: that's where the
+        # command starts.
+        hits = [m for m in (p.search(t) for p in self._patterns) if m]
+        if not hits:
+            return t
+        first = min(hits, key=lambda m: m.start())
+        rest = t[first.end():].strip()
+        return rest if rest else t
 
     def is_wake_only(self, text: str) -> bool:
         """True iff `text` contains a wake word and nothing else of substance.

@@ -95,6 +95,13 @@ declare -A REQUIRED_BINS=(
     [xdg-open]="xdg-utils|xdg-utils"
     [curl]="curl|curl"
     [systemctl]="systemd|systemd"
+    # whisper.cpp's HTTP server IS the recognizer (Vosk is gone since 2.0.0),
+    # so without it the app installs fine and then fails every transcription
+    # with "Connection refused" on the whisper port (issue #3). Marked '-|-'
+    # because where it comes from varies (official repo, AUR, distro repo, or
+    # a source build) -- check_prereqs prints a dedicated hint for it instead
+    # of folding it into the pacman/apt one-liner.
+    [whisper-server]="-|-"
 )
 
 check_prereqs() {
@@ -122,7 +129,11 @@ check_prereqs() {
     if [[ ${#missing_bins[@]} -gt 0 ]]; then
         err "Missing required dependencies: ${missing_bins[*]}"
         echo
+        # Skip the one-liner when nothing in it is installable that way
+        # (e.g. whisper-server is the only thing missing).
+        [[ ${#missing_pkgs[@]} -eq 0 && "$distro" != "unknown" ]] && distro="none"
         case "$distro" in
+            none) ;;
             arch)
                 printf "To install on Arch/CachyOS/Manjaro, run:\n"
                 printf "    ${c_bold}sudo pacman -S %s${c_reset}\n" "${missing_pkgs[*]}"
@@ -137,6 +148,17 @@ check_prereqs() {
                 printf "    ${c_bold}%s${c_reset}\n" "${missing_bins[*]}"
                 ;;
         esac
+        # whisper-server gets its own hint (see REQUIRED_BINS). The pattern
+        # match below checks whether it's anywhere in the missing list.
+        if [[ " ${missing_bins[*]} " == *" whisper-server "* ]]; then
+            echo
+            # CachyOS ships whisper-cpp in its own repos; vanilla Arch may not,
+            # so point those users at the AUR instead of a pacman line that fails.
+            printf "${c_bold}whisper-server${c_reset} comes from whisper.cpp:\n"
+            printf "    CachyOS:     ${c_bold}sudo pacman -S whisper-cpp${c_reset}\n"
+            printf "    Other Arch:  install whisper.cpp from the AUR with your AUR helper\n"
+            printf "    Elsewhere:   build it from https://github.com/ggml-org/whisper.cpp\n"
+        fi
         echo
         die "Re-run ./install.sh after installing."
     fi
@@ -286,11 +308,8 @@ install_whisper_models() {
         ok "Silero VAD model installed."
     fi
 
-    # whisper-server is a system binary (pacman: whisper-cpp), not something
-    # we install. Only the whisper backend needs it, so warn instead of die.
-    if ! command -v whisper-server >/dev/null 2>&1; then
-        warn "whisper-server not found on PATH. The whisper backend needs it: install the 'whisper-cpp' package."
-    fi
+    # whisper-server presence is enforced up front in check_prereqs (it's a
+    # hard requirement now, not an optional backend).
 }
 
 # -- Config ------------------------------------------------------------------
